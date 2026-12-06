@@ -37,7 +37,7 @@ impl InputEmulationError {
             Self::Emulate(EmulationError::Ashpd(e)) => portal_not_on_bus(e),
             #[cfg(wlroots)]
             Self::Emulate(EmulationError::Wayland(e)) => compositor_gone(e),
-            #[cfg(wlroots)]
+            #[cfg(any(wlroots, libei))]
             Self::Emulate(EmulationError::Stalled(_)) => true,
             _ => false,
         }
@@ -98,8 +98,9 @@ pub enum EmulationError {
     #[cfg(wlroots)]
     #[error("event not representable by the backend: {0:?}")]
     InvalidEvent(input_event::Event),
-    /// the compositor read nothing while a release waited
-    #[cfg(wlroots)]
+    /// the compositor (wlroots) or EIS (libei) read nothing while a write
+    /// waited
+    #[cfg(any(wlroots, libei))]
     #[error("the compositor read no input for {0:?}")]
     Stalled(std::time::Duration),
     #[cfg(any(rdp, libei))]

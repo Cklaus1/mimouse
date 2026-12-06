@@ -2,15 +2,22 @@ use futures::{StreamExt, future};
 use std::{
     collections::HashSet,
     env, fs, io,
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+    io::{Interest, unix::AsyncFd},
+    sync::watch,
+    task::JoinHandle,
+};
 
 use ashpd::desktop::{
     PersistMode, Session,
@@ -34,6 +41,10 @@ use crate::{PermissionPending, error::EmulationError};
 use super::geometry::{Rect, entry_point};
 use super::text::{self, Keystroke, Layout};
 use super::{Edge, Emulation, EmulationHandle, TextSupport, error::LibeiEmulationCreationError};
+
+/// how long a write waits for the EIS to read before the backend counts as
+/// stalled (as wlroots' `RELEASE_TIMEOUT`)
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// a device interface, with the device it belongs to
 type Slot<T> = Arc<RwLock<Option<(ei::Device, T)>>>;
@@ -223,9 +234,11 @@ impl LibeiEmulation {
             d.frame(self.conn.serial(), now);
             (x, y)
         };
-        self.context
-            .flush()
-            .map_err(|e| io::Error::new(e.kind(), e))?;
+        match self.context.flush() {
+            // reis keeps what did not fit: the next event's flush sends it
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            r => r.map_err(|e| io::Error::new(e.kind(), e))?,
+        }
         Ok(Some(point))
     }
 }
@@ -347,9 +360,7 @@ impl Emulation for LibeiEmulation {
                 KeyboardEvent::Modifiers { .. } => {}
             },
         }
-        self.context
-            .flush()
-            .map_err(|e| io::Error::new(e.kind(), e))?;
+        flush(&self.context).await?;
         Ok(())
     }
 
@@ -425,7 +436,30 @@ async fn ei_event_handler(
     loop {
         let event = events.next().await.ok_or(EmulationError::EndOfStream)??;
         handle_ei_event(event, devices)?;
-        context.flush().map_err(|e| io::Error::new(e.kind(), e))?;
+        flush(context).await?;
+    }
+}
+
+/// Sends what reis has queued. reis keeps what does not fit in the socket,
+/// so a full socket (the EIS is not reading) is waited out, at most
+/// `RELEASE_TIMEOUT`.
+async fn flush(context: &ei::Context) -> Result<(), EmulationError> {
+    match context.flush() {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        r => return Ok(r.map_err(|e| io::Error::new(e.kind(), e))?),
+    }
+    // a duplicate: the event stream already registered the fd with tokio
+    let fd = AsyncFd::with_interest(context.as_fd().try_clone_to_owned()?, Interest::WRITABLE)?;
+    let deadline = tokio::time::Instant::now() + RELEASE_TIMEOUT;
+    loop {
+        let Ok(writable) = tokio::time::timeout_at(deadline, fd.writable()).await else {
+            return Err(EmulationError::Stalled(RELEASE_TIMEOUT));
+        };
+        let mut writable = writable?;
+        match context.flush() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => writable.clear_ready(),
+            r => return Ok(r.map_err(|e| io::Error::new(e.kind(), e))?),
+        }
     }
 }
 
@@ -692,5 +726,75 @@ mod tests {
         .await;
         assert!(devices.keyboard.read().unwrap().is_none());
         assert!(devices.resumed.read().unwrap().is_empty());
+    }
+
+    /// Queues requests until the socket buffer is full: reis then holds
+    /// the rest and its `flush` says `WouldBlock`. Returns how many.
+    fn fill(context: &ei::Context) -> usize {
+        let handshake = context.handshake();
+        let mut queued = 0;
+        loop {
+            for _ in 0..1024 {
+                handshake.handshake_version(1);
+            }
+            queued += 1024;
+            match context.flush() {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return queued,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// a client context on a nonblocking socket, and the EIS end
+    fn pair() -> (ei::Context, UnixStream) {
+        let (client, server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        (ei::Context::new(client).unwrap(), server)
+    }
+
+    /// the bytes of one queued request
+    fn request_len() -> usize {
+        use std::io::Read;
+        let (context, mut server) = pair();
+        context.handshake().handshake_version(1);
+        context.flush().unwrap();
+        let mut buf = [0; 64];
+        server.read(&mut buf).unwrap()
+    }
+
+    /// mutter not reading for a moment fills the socket. reis keeps what
+    /// did not fit, so `flush` waits for the EIS to read instead of ending
+    /// the backend (it stopped emulation until `enable-emulation`), and
+    /// every byte arrives.
+    #[tokio::test]
+    async fn a_full_socket_waits_for_the_eis_to_read() {
+        use std::io::Read;
+        let (context, mut server) = pair();
+        let expected = fill(&context) * request_len();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut buf = vec![0; 1 << 16];
+            let mut total = 0;
+            while total < expected {
+                total += server.read(&mut buf).unwrap();
+            }
+            total
+        });
+        flush(&context).await.unwrap();
+        assert_eq!(reader.join().unwrap(), expected);
+    }
+
+    /// An EIS that stops reading fails the flush after `RELEASE_TIMEOUT`
+    /// with a transient error, so the emulation task recreates the backend.
+    #[tokio::test]
+    async fn a_flush_fails_transiently_when_the_eis_stops_reading() {
+        let (context, _server) = pair();
+        fill(&context);
+        let started = tokio::time::Instant::now();
+        let error = flush(&context).await.unwrap_err();
+        assert!(started.elapsed() >= RELEASE_TIMEOUT);
+        assert!(matches!(error, EmulationError::Stalled(RELEASE_TIMEOUT)));
+        assert!(crate::error::InputEmulationError::from(error).is_transient());
     }
 }
