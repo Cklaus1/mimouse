@@ -51,6 +51,7 @@ First MiMouse release. MiMouse is originally forked from [Lan Mouse](https://git
 - Input the capture backend still held when control returned is no longer sent to the peer after it was released.
 - Linux: the service no longer aborts with a core dump when it stops (a portal connection dropped after the event loop had ended).
 - Two people can work on the two machines at once: moving back across the edge while another machine controls this one only gives control back to it. Before, this machine then captured its own mouse and keyboard and sent them to the other machine, so the person at it lost control and the two machines took control from each other on each crossing. Input from the other machine that arrives after it was told to leave is dropped.
+- GNOME (Wayland): input emulation no longer stops for good when mutter is slow to read input for a moment (`io error: Resource temporarily unavailable (os error 11)`, then "emulation is disabled on the target device" on the controlling machine until `mimouse cli enable-emulation`). MiMouse now waits up to 1 s for mutter, and if it still reads nothing, reconnects emulation by itself.
 
 ### Security
 
